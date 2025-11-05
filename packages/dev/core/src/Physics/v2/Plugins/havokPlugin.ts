@@ -20,7 +20,7 @@ import type {
     IBasePhysicsCollisionEvent,
     ConstrainedBodyPair,
 } from "../IPhysicsEnginePlugin";
-import type { IRaycastQuery, PhysicsRaycastResult } from "../../physicsRaycastResult";
+import { IRaycastQuery, PhysicsRaycastResult } from "../../physicsRaycastResult";
 import { Logger } from "../../../Misc/logger";
 import type { PhysicsBody } from "../physicsBody";
 import type { PhysicsConstraint, Physics6DoFConstraint } from "../physicsConstraint";
@@ -316,7 +316,8 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
 
     public constructor(
         private _useDeltaForWorldStep: boolean = true,
-        hpInjection: any = HK
+        hpInjection: any = HK,
+        maxQueryCollectorHits: number = 1
     ) {
         if (typeof hpInjection === "function") {
             Logger.Error("Havok is not ready. Please make sure you await HK() before using the plugin.");
@@ -330,7 +331,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
             return;
         }
         this.world = this._hknp.HP_World_Create()[1];
-        this._queryCollector = this._hknp.HP_QueryCollector_Create(1)[1];
+        this._queryCollector = this._hknp.HP_QueryCollector_Create(maxQueryCollectorHits)[1];
     }
     /**
      * If this plugin is supported
@@ -2106,24 +2107,53 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
      *
      * @param from - The start point of the raycast.
      * @param to - The end point of the raycast.
-     * @param result - The PhysicsRaycastResult object to store the result of the raycast.
+     * @param result - The PhysicsRaycastResult object (or array of PhysicsRaycastResults) to store the result of the raycast.
      * @param query - The raycast query options. See [[IRaycastQuery]] for more information.
      *
      * Performs a raycast. It takes in two points, from and to, and a PhysicsRaycastResult object to store the result of the raycast.
      * It then performs the raycast and stores the hit data in the PhysicsRaycastResult object.
+     * If result is an empty array, it will be populated with every detected raycast hit.
+     * If result is a populated array, it will only fill the PhysicsRaycastResults present in the array.
      */
-    public raycast(from: Vector3, to: Vector3, result: PhysicsRaycastResult, query?: IRaycastQuery): void {
+    public raycast(from: Vector3, to: Vector3, result: PhysicsRaycastResult|Array<PhysicsRaycastResult>, query?: IRaycastQuery): void {
         const queryMembership = query?.membership ?? ~0;
         const queryCollideWith = query?.collideWith ?? ~0;
         const shouldHitTriggers = query?.shouldHitTriggers ?? false;
 
-        result.reset(from, to);
+        if (Array.isArray(result)) {
+            for (const raycastResult of result) {
+                raycastResult.reset(from, to);
+            }
+        } else {
+            result.reset(from, to);
+        }
 
         const bodyToIgnore = query?.ignoreBody ? [BigInt(query.ignoreBody._pluginData.hpBodyId[0])] : [BigInt(0)];
         const hkQuery = [this._bVecToV3(from), this._bVecToV3(to), [queryMembership, queryCollideWith], shouldHitTriggers, bodyToIgnore];
         this._hknp.HP_World_CastRayWithCollector(this.world, this._queryCollector, hkQuery);
 
-        if (this._hknp.HP_QueryCollector_GetNumHits(this._queryCollector)[1] > 0) {
+        const numHits = this._hknp.HP_QueryCollector_GetNumHits(this._queryCollector)[1];
+        if (numHits <= 0)
+            return;
+
+        if (Array.isArray(result)) {
+            if (!result.length) {
+                for (let i = 0; i < numHits; i++) {
+                    const raycastResult = new PhysicsRaycastResult();
+                    raycastResult.reset(from, to);
+                    result.push(raycastResult);
+                }
+            }
+
+            for (let i = 0; i < Math.min(numHits, result.length); i++) {
+                const raycastResult = result[i];
+
+                const [, hitData] = this._hknp.HP_QueryCollector_GetCastRayResult(this._queryCollector, i)[1];
+
+                this._populateHitData(hitData, raycastResult);
+                raycastResult.calculateHitDistance();
+            }
+        } else {
             const [, hitData] = this._hknp.HP_QueryCollector_GetCastRayResult(this._queryCollector, 0)[1];
 
             this._populateHitData(hitData, result);
